@@ -69,7 +69,7 @@ export const GET: RequestHandler = async ({ params, url, fetch, platform }) => {
 			: 'en';
 
 		const cache = edgeCache();
-		const cacheKey = new Request(`${url.origin}${url.pathname}?locale=${locale}`);
+		const cacheKey = new Request(`${SITE_CANONICAL_HOST}${url.pathname}?locale=${locale}`);
 		const waitUntil = (work: Promise<unknown>) => {
 			const ctx = platform?.ctx ?? platform?.context;
 			if (ctx) ctx.waitUntil(work);
