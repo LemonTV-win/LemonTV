@@ -10,6 +10,19 @@ import * as schema from '$lib/server/db/schema';
 import { sql } from 'drizzle-orm';
 import placeholderAvatar from '$assets/placeholder_avatar.png';
 
+const OG_CACHE_CONTROL = 'public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400';
+const OG_NOT_FOUND_CACHE_CONTROL = 'public, max-age=300';
+
+type EdgeCache = {
+	match(request: Request): Promise<Response | undefined>;
+	put(request: Request, response: Response): Promise<void>;
+};
+
+const edgeCache = (): EdgeCache | null =>
+	(globalThis as unknown as { caches?: { default?: EdgeCache } }).caches?.default ?? null;
+
+const assetDataUriCache = new Map<string, string>();
+
 /**
  * Load a static asset as a data URI. Static files must come from the ASSETS
  * binding — SvelteKit's fetch falls through to the network for them, and the
@@ -17,10 +30,14 @@ import placeholderAvatar from '$assets/placeholder_avatar.png';
  * resolvable image source.
  */
 async function loadAssetDataUri(fetchFn: typeof fetch, path: string): Promise<string> {
+	const cached = assetDataUriCache.get(path);
+	if (cached) return cached;
 	const res = await fetchFn(path);
 	if (!res.ok) throw new Error(`Failed to load asset ${path}: HTTP ${res.status}`);
 	const type = res.headers.get('content-type') ?? 'image/png';
-	return `data:${type};base64,${Buffer.from(await res.arrayBuffer()).toString('base64')}`;
+	const uri = `data:${type};base64,${Buffer.from(await res.arrayBuffer()).toString('base64')}`;
+	assetDataUriCache.set(path, uri);
+	return uri;
 }
 
 async function loadGoogleFont(font: string, text: string) {
@@ -46,21 +63,38 @@ export const GET: RequestHandler = async ({ params, url, fetch, platform }) => {
 				)
 		: fetch;
 	try {
-		console.info(`[API][OG][Players] Incoming request`, {
-			id: params.id,
-			q: Object.fromEntries(url.searchParams.entries())
-		});
 		const searchParams = url.searchParams;
 		const locale: Locale = isLocale(searchParams.get('locale'))
 			? assertIsLocale(searchParams.get('locale'))
 			: 'en';
+
+		const cache = edgeCache();
+		const cacheKey = new Request(`${url.origin}${url.pathname}?locale=${locale}`);
+		const waitUntil = (work: Promise<unknown>) => {
+			const ctx = platform?.ctx ?? platform?.context;
+			if (ctx) ctx.waitUntil(work);
+		};
+		if (cache) {
+			const cached = await cache.match(cacheKey).catch(() => undefined);
+			if (cached) return cached;
+		}
+
+		console.info(`[API][OG][Players] Incoming request`, {
+			id: params.id,
+			q: Object.fromEntries(url.searchParams.entries())
+		});
 
 		console.info(`[API][OG][Players] Fetching player by id/slug`);
 		const id = params.id;
 		const player = await getPlayer(id);
 		if (!player) {
 			console.info(`[API][OG][Players] Player not found`);
-			return new Response('Player not found', { status: 404 });
+			const missing = new Response('Player not found', {
+				status: 404,
+				headers: { 'Cache-Control': OG_NOT_FOUND_CACHE_CONTROL }
+			});
+			if (cache) waitUntil(cache.put(cacheKey, missing.clone()).catch(() => {}));
+			return missing;
 		}
 		console.info(`[API][OG][Players] Player found: ${player.name}`);
 
@@ -134,14 +168,16 @@ export const GET: RequestHandler = async ({ params, url, fetch, platform }) => {
 		// Nationality names from country codes
 		const nationalityNames = (player.nationalities || []).join(', ');
 
-		const bgImage = await loadAssetDataUri(assetFetch, '/blurred.jpg');
+		const [bgImage, logo] = await Promise.all([
+			loadAssetDataUri(assetFetch, '/blurred.jpg'),
+			loadAssetDataUri(assetFetch, '/favicon-96x96.png')
+		]);
 		const labelTeam = m['content.players.current_teams']
 			? m['content.players.current_teams']({ count: currentTeams.length }, { locale })
 			: 'Team';
 		const labelLatestEvent = m.attended_events(undefined, { locale });
 		const profileLabel = 'Player Profile • LemonTV';
 		const canonicalUrl = `${SITE_CANONICAL_HOST}/players/${player.slug || player.id}`;
-		const logo = await loadAssetDataUri(assetFetch, '/favicon-96x96.png');
 
 		console.info(`[API][OG][Players] Building markup`);
 		const statBoxStyle =
@@ -294,18 +330,29 @@ export const GET: RequestHandler = async ({ params, url, fetch, platform }) => {
 		const asciiGlyphs =
 			'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,:;/#%()-–—•?';
 		const textForFont = `${player.name} ${currentTeamLabel} ${latestEventName ?? ''} ${labelTeam} ${labelLatestEvent} ${nationalityNames} ${canonicalUrl} ${profileLabel} ${asciiGlyphs} ${m.wins(undefined, { locale })} ${m.win_rate(undefined, { locale })} ${m.kd_ratio(undefined, { locale })} ${m.rating(undefined, { locale })}`;
+		const [sairaData, notoData] = await Promise.all([
+			loadGoogleFont('Saira', textForFont),
+			loadGoogleFont('Noto+Sans+JP', textForFont)
+		]);
 		const res = new ImageResponse(markup as any, {
 			width: 1200,
 			height: 630,
 			fonts: [
-				{ name: 'Saira', data: await loadGoogleFont('Saira', textForFont) },
-				{ name: 'Noto Sans JP', data: await loadGoogleFont('Noto+Sans+JP', textForFont) }
+				{ name: 'Saira', data: sairaData },
+				{ name: 'Noto Sans JP', data: notoData }
 			]
 		});
 		console.info(`[API][OG][Players] Rendering image (awaiting blob)`);
 		const blob = await res.blob();
 		console.info(`[API][OG][Players] Image ready, sending response (${blob.size} bytes)`);
-		return new Response(blob, { headers: { 'Content-Type': 'image/png' } });
+		const response = new Response(blob, {
+			headers: {
+				'Content-Type': 'image/png',
+				'Cache-Control': OG_CACHE_CONTROL
+			}
+		});
+		if (cache) waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
+		return response;
 	} catch (error) {
 		console.error('[API][OG][Players] Failed to generate image:', error);
 		return new Response('Failed to generate player OG image', { status: 500 });

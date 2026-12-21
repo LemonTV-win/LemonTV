@@ -11,6 +11,12 @@ declare global {
 			env: {
 				ASSETS: { fetch: typeof fetch };
 			};
+			ctx?: {
+				waitUntil(promise: Promise<unknown>): void;
+			};
+			context?: {
+				waitUntil(promise: Promise<unknown>): void;
+			};
 		}
 	}
 }
